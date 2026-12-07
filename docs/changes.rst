@@ -12,7 +12,8 @@ skops Changelog
 v0.17
 -----
 - Loading a bound method from a skops file now checks that the object the
-  method is taken from is built as the type the file declares for it. A crafted
+  method is taken from is built as the type the file declares for it, and that
+  the attribute read from it is a method bound to that object. A crafted
   file could name a trusted type as the method's owner while a node that ignores
   its declared type, such as an object array or a ``functools.partial``, built
   an unrelated object, so ``getattr`` reached one of that object's attributes

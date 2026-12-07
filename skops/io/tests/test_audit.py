@@ -14,6 +14,7 @@ from zipfile import ZipFile
 import numpy as np
 import pytest
 from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import FunctionTransformer
 from sklearn.tree import DecisionTreeClassifier
 
@@ -39,7 +40,7 @@ from skops.io._general import (
     operator_func_get_state,
 )
 from skops.io._protocol import PROTOCOL
-from skops.io._utils import LoadContext, get_state, gettype
+from skops.io._utils import LoadContext, SaveContext, get_state, gettype
 from skops.io.tests._utils import make_load_context, make_save_context
 
 
@@ -220,42 +221,45 @@ def test_method_node_invalid_state():
         MethodNode(state, load_context, trusted=None)
 
 
-def test_method_node_rejects_obj_constructing_unexpected_type():
+@pytest.mark.parametrize(
+    "owner, built",
+    [((), "builtins.tuple"), (partial(len), "functools.partial")],
+    ids=["tuple", "partial"],
+)
+def test_method_node_rejects_obj_constructing_unexpected_type(owner, built):
     # ``__init__`` only checks that the declared type of the node equals the
     # declared type of its ``obj``. Here ``obj`` declares the method owner's
-    # type, so that check passes, but it is a plain ``TupleNode`` and builds a
-    # tuple, not a ``FunctionTransformer``. Without the check in ``_construct``
-    # ``getattr`` would reach a tuple's attribute under a trusted-looking name;
-    # the constructed type is checked against the declared one, so it is
-    # refused instead.
+    # type, so that check passes, but its node builds a tuple or a
+    # ``functools.partial``, not a ``FunctionTransformer``. Without the check in
+    # ``_construct`` ``getattr`` would reach an attribute of that object under
+    # a trusted-looking name; the built object is checked against the declared
+    # type, so it is refused instead.
     state = method_get_state(FunctionTransformer().fit, make_save_context())
     declared = state["content"]["obj"]
-    state["content"]["obj"] = {
-        "__class__": declared["__class__"],
-        "__module__": declared["__module__"],
-        "__loader__": "TupleNode",
-        "content": [],
-    }
+    owner_state = get_state(owner, make_save_context())
+    owner_state["__class__"] = declared["__class__"]
+    owner_state["__module__"] = declared["__module__"]
+    state["content"]["obj"] = owner_state
     # the declared types still match, so the tree builds without error
     node = get_tree(state, make_load_context(), trusted=None)
     msg = re.escape(
         f"Expected object of type {declared['__module__']}.{declared['__class__']},"
-        " got builtins.tuple"
+        f" got {built}"
     )
     with pytest.raises(ValueError, match=msg):
         node.construct()
 
 
-def test_method_node_rejects_object_array_owner_before_getattr(tmp_path):
+def test_method_node_rejects_object_array_owner_before_getattr():
     # The vector from the advisory: ``obj`` is an object-array ``NdArrayNode``
     # that declares a trusted owner but builds a numpy array, and ``func`` is
-    # ``tofile``. Without the check, ``getattr(ndarray, "tofile")`` followed by a
-    # call would write attacker-chosen bytes to disk. The check rejects the file
-    # before the attribute is even looked up, so nothing is written.
+    # ``tofile``, which writes the array to a file when called. The owner is
+    # refused before the attribute is looked up. That nothing is written while
+    # loading such a file is checked end to end in
+    # ``test_method_node_receiver_of_other_type_is_rejected``.
     state = method_get_state(FunctionTransformer().fit, make_save_context())
     declared = state["content"]["obj"]
-    target = tmp_path / "written_by_payload"
-    array_state = get_state(np.array([str(target)], dtype=object), make_save_context())
+    array_state = get_state(np.array(["payload"], dtype=object), make_save_context())
     array_state["__class__"] = declared["__class__"]
     array_state["__module__"] = declared["__module__"]
     state["content"]["obj"] = array_state
@@ -264,16 +268,77 @@ def test_method_node_rejects_object_array_owner_before_getattr(tmp_path):
     node = get_tree(state, make_load_context(), trusted=None)
     with pytest.raises(ValueError, match=r"got numpy\.ndarray"):
         node.construct()
-    assert not target.exists()
 
 
-def test_method_node_loads_genuine_bound_method():
-    # The check in ``_construct`` does not get in the way of a real bound method,
-    # whose owner is constructed as its declared type.
-    data = dumps(FunctionTransformer().fit)
+def test_method_node_rejects_owner_of_module_not_imported():
+    # The declared class is looked up in the modules imported so far, and an
+    # owner whose declared module is not among them is refused. Here the lookup
+    # must not end up as ``getattr(None, "__class__")``, which is the type of
+    # the ``None`` this owner builds.
+    declared = {"__class__": "__class__", "__module__": "a_module_not_imported"}
+    owner_state = {**declared, "__loader__": "JsonNode", "content": "null"}
+    state = {
+        **declared,
+        "__loader__": "MethodNode",
+        "content": {"obj": owner_state, "func": "__eq__"},
+    }
+    node = get_tree(state, make_load_context(), trusted=None)
+    with pytest.raises(ValueError, match=r"got builtins\.NoneType"):
+        node.construct()
+
+
+@pytest.mark.parametrize("func", ["__class__", "__reduce_ex__", "validate", "func"])
+def test_method_node_rejects_attribute_not_bound_to_owner(func):
+    # ``func`` can name any attribute of the owner, while only a Python method
+    # bound to the owner is saved as a ``MethodNode``. ``__class__`` is the
+    # owner's class and ``__reduce_ex__`` a built-in method. ``validate`` and
+    # ``func`` are instance attributes saved in the file: a bool, and a method
+    # bound to another object.
+    owner = FunctionTransformer(func=FunctionTransformer().transform)
+    state = method_get_state(owner.fit, make_save_context())
+    state["content"]["func"] = func
+
+    node = get_tree(state, make_load_context(), trusted=None)
+    msg = f"FunctionTransformer.{func} to be a method bound to the loaded object"
+    with pytest.raises(ValueError, match=msg):
+        node.construct()
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        FunctionTransformer().fit,
+        Pipeline([("clf", LogisticRegression())]).predict_proba,
+    ],
+    ids=["function", "available_if"],
+)
+def test_method_node_loads_genuine_bound_method(method):
+    # The checks in ``_construct`` do not get in the way of a real bound method.
+    # ``Pipeline.predict_proba`` is not a function of the class but an
+    # ``available_if`` descriptor, which also returns a method bound to its
+    # owner.
+    data = dumps(method)
     loaded = loads(data, trusted=get_untrusted_types(data=data))
-    assert loaded.__func__.__name__ == "fit"
-    assert isinstance(loaded.__self__, FunctionTransformer)
+    assert loaded.__func__.__name__ == method.__func__.__name__
+    assert type(loaded.__self__) is type(method.__self__)
+
+
+@pytest.mark.parametrize("module", ["numpy.ma", "numpy.ma.core"])
+def test_method_node_owner_module_of_another_version(module):
+    # The module of a class can differ between the versions writing and reading
+    # a file: ``MaskedArray`` is in ``numpy.ma.core`` before numpy 2 and in
+    # ``numpy.ma`` since. Both names are the same class, which is what the owner
+    # is compared with, so a file written with either of them loads.
+    method = np.ma.MaskedArray([1, 2], mask=[False, True]).filled
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as zip_file:
+        state = method_get_state(method, SaveContext(zip_file=zip_file))
+    state["__module__"] = state["content"]["obj"]["__module__"] = module
+
+    load_context = LoadContext(src=ZipFile(buffer), protocol=PROTOCOL)
+    loaded = get_tree(state, load_context, trusted=None).construct()
+    assert type(loaded.__self__) is np.ma.MaskedArray
+    assert loaded(0).tolist() == method(0).tolist()
 
 
 def test_method_node_receiver_of_other_type_is_rejected(tmp_path):
