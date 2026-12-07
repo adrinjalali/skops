@@ -1619,6 +1619,14 @@ def test_dictionary_with_keys_colliding_in_json_raises(obj):
         dumps(obj)
 
 
+@pytest.mark.parametrize("key", [(1, 2), 1j], ids=["tuple", "complex"])
+def test_dictionary_with_key_not_supported_by_json_raises(key):
+    # JSON only has keys of these types, so ``json.dumps`` refuses the rest
+    msg = "keys must be str, int, float, bool or None"
+    with pytest.raises(TypeError, match=msg):
+        dumps({key: 1})
+
+
 def test_dictionary_with_mixed_key_types():
     # bool keys are left out: they are rebuilt with ``bool("false")``, which
     # gives True, a separate issue
